@@ -149,4 +149,56 @@ def test_delete_exports_bulk_mixes_movies_and_episodes(session, media_root):
     assert count == 2
     assert session.scalar(select(func.count()).select_from(Export)) == 0
     assert not (media_root / "Movies").exists()
-    assert not (media_root / "TV Shows").exists()
+    tv = media_root / "TV Shows"
+    assert not tv.exists() or not any(tv.iterdir())  # no show folders left
+
+
+def test_delete_removes_folders_left_with_only_media_server_metadata(tmp_path):
+    from types import SimpleNamespace
+
+    from app.config import Settings
+    from app.exporter import _prune_export_dirs
+
+    root = tmp_path
+    settings = Settings(media_root=root, dev=True)
+    show = root / "TV Shows" / "The Wire (2002)"
+    s1, s2 = show / "Season 01", show / "Season 02"
+    s1.mkdir(parents=True)
+    s2.mkdir(parents=True)
+    # Jellyfin leftovers after our .strm/.nfo were removed
+    for f in (show / "tvshow.nfo", show / "folder.jpg", s1 / "season.nfo",
+              s1 / "The Wire S01E01-thumb.jpg"):
+        f.write_text("x")
+    # Season 02 still has a stream → whole show must survive, only S01 goes
+    (s2 / "The Wire S02E01.strm").write_text("http://x")
+    ep = SimpleNamespace(kind="episode",
+                         target_path="TV Shows/The Wire (2002)/Season 01/The Wire S01E01.strm")
+    _prune_export_dirs(settings, [ep])
+    assert not s1.exists()
+    assert show.is_dir() and (s2 / "The Wire S02E01.strm").exists()
+
+    (s2 / "The Wire S02E01.strm").unlink()
+    ep2 = SimpleNamespace(kind="episode",
+                          target_path="TV Shows/The Wire (2002)/Season 02/The Wire S02E01.strm")
+    _prune_export_dirs(settings, [ep2])
+    assert not show.exists()
+    assert (root / "TV Shows").is_dir()  # base dir is never removed
+
+
+def test_delete_keeps_movie_folder_with_real_media(tmp_path):
+    from types import SimpleNamespace
+
+    from app.config import Settings
+    from app.exporter import _prune_export_dirs
+
+    settings = Settings(media_root=tmp_path, dev=True)
+    folder = tmp_path / "Movies" / "Heat (1995)"
+    folder.mkdir(parents=True)
+    (folder / "poster.jpg").write_text("x")
+    (folder / "Heat (1995).mkv").write_text("x")
+    mv = SimpleNamespace(kind="movie", target_path="Movies/Heat (1995)/Heat (1995).strm")
+    _prune_export_dirs(settings, [mv])
+    assert folder.is_dir()
+    (folder / "Heat (1995).mkv").unlink()
+    _prune_export_dirs(settings, [mv])
+    assert not folder.exists()

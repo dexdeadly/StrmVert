@@ -8,6 +8,7 @@ keep an :class:`Export` row per file so the Exports tab can manage them.
 from __future__ import annotations
 
 import logging
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -20,7 +21,6 @@ from app.models import Episode, Export, Movie
 from app.nfo import episode_nfo, movie_nfo, tvshow_nfo
 from app.settings_store import effective as effective_settings
 from app.strm import (
-    _prune_up,
     delete_files,
     episode_targets,
     movie_targets,
@@ -309,8 +309,7 @@ def rewrite_export(session: Session, export: Export, settings: Settings | None =
 def delete_export(session: Session, export: Export, settings: Settings | None = None) -> None:
     settings = settings or effective_settings()
     delete_files(settings.media_root, [export.target_path, export.nfo_path])
-    if export.kind == "episode":
-        _prune_orphan_show_nfo(settings, export)
+    _prune_export_dirs(settings, [export])
     session.delete(export)
     session.commit()
 
@@ -320,19 +319,12 @@ def delete_exports_bulk(
 ) -> int:
     """Delete many export rows + their files in one pass (one commit)."""
     settings = settings or effective_settings()
-    show_dirs: set[Path] = set()
     for export in exports:
         delete_files(settings.media_root, [export.target_path, export.nfo_path])
-        if export.kind == "episode":
-            try:
-                strm_abs = resolve_within(settings.media_root, export.target_path)
-                show_dirs.add(strm_abs.parent.parent)
-            except ValueError:
-                pass
+    _prune_export_dirs(settings, exports)
+    for export in exports:
         session.delete(export)
     session.commit()
-    for show_dir in show_dirs:
-        _prune_show_dir(settings, show_dir)
     return len(exports)
 
 
@@ -350,24 +342,62 @@ def delete_series_exports(
     return delete_exports_bulk(session, exports, settings)
 
 
-def _prune_show_dir(settings: Settings, show_dir: Path) -> None:
-    """If deleting episodes left only a stray tvshow.nfo behind, drop it too."""
-    if not show_dir.is_dir():
+# Anything with one of these extensions is real content and keeps its folder
+# alive. Everything else (Jellyfin/Emby/Kodi thumbs, posters, season.nfo,
+# tvshow.nfo, .actors, …) is metadata the media server generated next to our
+# .strm files, and goes with the folder once the last stream is deleted.
+_MEDIA_EXTS = {
+    ".strm", ".mkv", ".mp4", ".m4v", ".avi", ".mov", ".wmv", ".ts", ".m2ts",
+    ".mpg", ".mpeg", ".webm", ".flv", ".iso", ".vob",
+}
+
+
+def _has_media(directory: Path) -> bool:
+    return any(p.suffix.lower() in _MEDIA_EXTS for p in directory.rglob("*") if p.is_file())
+
+
+def _prune_export_dirs(settings: Settings, exports: list[Export]) -> None:
+    """Remove season/show/movie folders left holding only media-server metadata."""
+    root = settings.media_root.resolve()
+    bases = {root}
+    for sub in (settings.movies_dir, settings.tv_dir):
+        try:
+            bases.add(resolve_within(root, sub))
+        except ValueError:
+            pass
+    candidates: set[Path] = set()
+    for export in exports:
+        try:
+            parent = resolve_within(root, export.target_path).parent
+        except ValueError:
+            continue
+        candidates.add(parent)  # movie folder, or Season NN
+        if export.kind == "episode":
+            candidates.add(parent.parent)  # Show (Year)
+    # Deepest first, so a season is handled before its show.
+    for directory in sorted(candidates, key=lambda p: len(p.parts), reverse=True):
+        _prune_media_dir(directory, root, bases)
+
+
+def _prune_media_dir(directory: Path, root: Path, bases: set[Path]) -> None:
+    if directory in bases or not directory.is_relative_to(root) or not directory.is_dir():
         return
-    survivors = [p for p in show_dir.rglob("*") if p.is_file()]
-    if survivors and all(p.name == "tvshow.nfo" for p in survivors):
-        for p in survivors:
-            p.unlink(missing_ok=True)
-        _prune_up(show_dir, settings.media_root.resolve())
-
-
-def _prune_orphan_show_nfo(settings: Settings, export: Export) -> None:
-    """If deleting the last episode left only a stray tvshow.nfo, drop it too."""
+    # Only ever remove folders nested inside the Movies / TV dirs.
+    if not any(directory.is_relative_to(b) for b in bases - {root}):
+        return
+    if _has_media(directory):
+        return
     try:
-        strm_abs = resolve_within(settings.media_root, export.target_path)
-    except ValueError:
+        shutil.rmtree(directory)
+    except OSError as exc:
+        log.warning("could not remove %s: %s", directory, exc)
         return
-    _prune_show_dir(settings, strm_abs.parent.parent)  # …/Show (Year)/Season NN/file → Show (Year)
+    parent = directory.parent
+    while parent not in bases and parent.is_relative_to(root) and parent.is_dir():
+        if any(parent.iterdir()):
+            break
+        parent.rmdir()
+        parent = parent.parent
 
 
 def verify_exports(session: Session, settings: Settings | None = None) -> dict[str, int]:

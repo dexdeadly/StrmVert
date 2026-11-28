@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -16,6 +18,7 @@ from app.config import get_settings
 from app.db import init_db
 from app.routers import auth, exports, health, library, servers
 from app.routers import settings as settings_router
+from app.strm import fix_permissions
 from app.templating import render
 
 logging.basicConfig(
@@ -32,6 +35,8 @@ async def lifespan(_app: FastAPI):
     settings = get_settings()
     settings.validate_runtime()
     init_db()
+    os.umask(settings.umask_bits)
+    _start_permission_repair()
     log.info("StrmVert %s ready — media root %s, auth %s",
              __version__, settings.media_root, "on" if settings.auth_enabled else "off")
 
@@ -40,6 +45,25 @@ async def lifespan(_app: FastAPI):
         yield
     finally:
         scheduler.shutdown()
+
+
+def _start_permission_repair() -> None:
+    """Fix ownership/modes of an existing library in the background (one pass per start)."""
+    if os.environ.get("STRMVERT_SKIP_PERMISSION_FIX"):
+        return
+
+    def _run() -> None:
+        from app.settings_store import effective
+
+        try:
+            eff = effective()
+            changed = fix_permissions(eff.media_root, [eff.movies_dir, eff.tv_dir], eff)
+            if changed:
+                log.info("permission repair: updated %d paths under %s", changed, eff.media_root)
+        except Exception:  # noqa: BLE001
+            log.exception("permission repair failed")
+
+    threading.Thread(target=_run, name="permission-repair", daemon=True).start()
 
 
 def create_app() -> FastAPI:

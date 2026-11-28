@@ -46,6 +46,11 @@ services:
       # Optional: re-sync every N hours (0 = manual only; also changeable in the UI).
       SYNC_INTERVAL_HOURS: "0"
       TZ: "America/New_York"
+      # File permissions for the library: 000 = anyone can delete exports.
+      # Optionally chown everything to a host user/group with PUID/PGID.
+      UMASK: "000"
+      # PUID: "1000"
+      # PGID: "100"
     volumes:
       - ./data:/app/data                 # StrmVert's SQLite DB + config
       - /srv/media/vods:/VODS            # <- the library folder Jellyfin/Emby scans

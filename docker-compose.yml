@@ -23,6 +23,12 @@ services:
       TMDB_ENABLED: "${TMDB_ENABLED:-false}"
       TMDB_API_KEY: "${TMDB_API_KEY:-}"
       TZ: "${TZ:-UTC}"
+      # Permissions of written .strm/.nfo files + folders. UMASK 000 (default)
+      # = 0777 dirs / 0666 files so any user/app can delete them. Set PUID/PGID
+      # to also chown them to a specific host user/group.
+      UMASK: "${UMASK:-000}"
+      # PUID: "1000"
+      # PGID: "100"
     volumes:
       # StrmVert's own SQLite DB + config.
       - ./data:/app/data

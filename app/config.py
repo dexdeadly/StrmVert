@@ -6,6 +6,7 @@ import sys
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _WEAK_KEYS = {"", "changeme", "change-me", "secret", "please-change-me"}
@@ -24,6 +25,14 @@ class Settings(BaseSettings):
     # Root for generated .strm / .nfo. In Docker this is /VODS — mount your
     # media library volume there.
     media_root: Path = Path("/VODS")
+    # Ownership / permissions of everything written under media_root. The
+    # container runs as root, so without these the library ends up root:root
+    # 0755/0644 and nobody else (SMB / File Station users, other apps) can
+    # delete it. UMASK is octal; the default 000 gives 0777 dirs / 0666 files.
+    # PUID / PGID (optional) chown each file and folder written.
+    puid: int | None = None
+    pgid: int | None = None
+    umask: str = "000"
 
     # --- library layout -------------------------------------------------
     movies_dir: str = "Movies"
@@ -47,6 +56,20 @@ class Settings(BaseSettings):
     tmdb_enabled: bool = False
     tmdb_api_key: str = ""
     tmdb_language: str = "en-US"
+
+    @field_validator("puid", "pgid", mode="before")
+    @classmethod
+    def _blank_id_is_none(cls, value):
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @property
+    def umask_bits(self) -> int:
+        try:
+            return int(str(self.umask).strip() or "0", 8) & 0o777
+        except ValueError:
+            return 0
 
     @property
     def db_path(self) -> Path:

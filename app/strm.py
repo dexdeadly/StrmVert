@@ -7,12 +7,16 @@ and recording :class:`app.models.Export` rows lives in the exports router.
 
 from __future__ import annotations
 
+import logging
+import os
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from app.config import Settings
+from app.config import Settings, get_settings
+
+log = logging.getLogger(__name__)
 
 _ILLEGAL_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _EMPTY_GROUP_RE = re.compile(r"\(\s*\)|\[\s*\]|\{\s*\}")
@@ -92,11 +96,78 @@ def resolve_within(root: Path, rel: PurePosixPath | str) -> Path:
     return candidate
 
 
+def apply_permissions(path: Path, settings: Settings | None = None) -> bool:
+    """Give ``path`` the configured mode (and PUID/PGID owner). True if changed."""
+    settings = settings or get_settings()
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return False
+    if path.is_symlink():
+        return False
+    is_dir = path.is_dir()
+    mode = (0o777 if is_dir else 0o666) & ~settings.umask_bits
+    changed = False
+    if (st.st_mode & 0o777) != mode:
+        os.chmod(path, mode)
+        changed = True
+    uid = settings.puid if settings.puid is not None else -1
+    gid = settings.pgid if settings.pgid is not None else -1
+    if (uid != -1 and st.st_uid != uid) or (gid != -1 and st.st_gid != gid):
+        try:
+            os.chown(path, uid, gid)
+            changed = True
+        except PermissionError:
+            log.warning("can't chown %s to %s:%s (not running as root?)", path, uid, gid)
+    return changed
+
+
+def _make_dirs(root: Path, directory: Path, settings: Settings) -> None:
+    """mkdir -p ``directory`` and apply permissions to every folder it creates."""
+    missing: list[Path] = []
+    current = directory
+    while current != root and current.is_relative_to(root) and not current.exists():
+        missing.append(current)
+        current = current.parent
+    directory.mkdir(parents=True, exist_ok=True)
+    for created in reversed(missing):
+        apply_permissions(created, settings)
+
+
 def write_file(root: Path, rel: PurePosixPath | str, content: str) -> Path:
+    settings = get_settings()
     dest = resolve_within(root, rel)
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    _make_dirs(root.resolve(), dest.parent, settings)
     dest.write_text(content if content.endswith("\n") else content + "\n", encoding="utf-8")
+    apply_permissions(dest, settings)
     return dest
+
+
+def fix_permissions(root: Path, subdirs: Iterable[str], settings: Settings | None = None) -> int:
+    """Re-apply permissions to everything under ``root/<subdir>``. Returns the change count.
+
+    Repairs libraries written before PUID/PGID/UMASK existed (root:root 0755/0644).
+    """
+    settings = settings or get_settings()
+    root = root.resolve()
+    changed = 0
+    for sub in subdirs:
+        if not sub:
+            continue
+        try:
+            base = resolve_within(root, sub)
+        except ValueError:
+            continue
+        if not base.is_dir():
+            continue
+        changed += apply_permissions(base, settings)
+        for dirpath, dirnames, filenames in os.walk(base):
+            for name in (*dirnames, *filenames):
+                try:
+                    changed += apply_permissions(Path(dirpath) / name, settings)
+                except OSError as exc:
+                    log.warning("permission fix failed for %s: %s", Path(dirpath) / name, exc)
+    return changed
 
 
 def write_strm(root: Path, rel: PurePosixPath | str, url: str) -> Path:

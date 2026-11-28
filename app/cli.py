@@ -90,6 +90,18 @@ def reset_password(args: argparse.Namespace) -> int:
         return 0
 
 
+def fix_permissions_cmd(_args: argparse.Namespace) -> int:
+    from app.settings_store import effective
+    from app.strm import fix_permissions
+
+    init_db()
+    eff = effective()
+    changed = fix_permissions(eff.media_root, [eff.movies_dir, eff.tv_dir], eff)
+    print(f"Updated {changed} paths under {eff.media_root} "
+          f"(umask {eff.umask}, owner {eff.puid}:{eff.pgid}).")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m app", description="StrmVert admin command line."
@@ -115,6 +127,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="The new password (omit to be prompted — keeps it out of shell history).",
     )
     rp.set_defaults(func=reset_password)
+
+    fp = sub.add_parser(
+        "fix-permissions",
+        help="Re-apply PUID/PGID/UMASK to every exported file and folder.",
+    )
+    fp.set_defaults(func=fix_permissions_cmd)
 
     return parser
 
